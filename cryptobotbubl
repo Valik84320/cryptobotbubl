@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Telegram-бот сповіщень про попит на криптовалюту (дані Binance).
+Запуск: TELEGRAM_TOKEN=токен_від_BotFather python3 crypto_alert_bot.py
+Потрібен лише Python 3.8+. Бот нічого не купує і не продає.
+"""
+import json, os, time, urllib.parse, urllib.request
+
+TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
+CHAT_ID = os.environ.get("CHAT_ID", "")
+
+# ---- Налаштування ----
+SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]  # додайте свої пари
+INTERVAL = "15m"
+BUY_HIGH = 0.60      # частка покупок вище цієї: попит зріс
+BUY_LOW = 0.40       # нижче цієї: попит впав
+PRICE_MOVE = 1.5     # зміна ціни за інтервал, %
+VOLUME_SPIKE = 2.0   # обсяг у стільки разів вище середнього
+CHECK_EVERY = 60     # секунд
+
+
+def get_json(url, params):
+    with urllib.request.urlopen(url + "?" + urllib.parse.urlencode(params), timeout=20) as r:
+        return json.load(r)
+
+
+def telegram(method, **params):
+    return get_json(f"https://api.telegram.org/bot{TOKEN}/{method}", params)
+
+
+def find_chat_id():
+    print("Напишіть своєму боту /start у Telegram...")
+    while True:
+        for update in telegram("getUpdates", timeout=10)["result"]:
+            chat = update.get("message", {}).get("chat", {})
+            if chat.get("type") == "private":
+                print("Ваш CHAT_ID:", chat["id"])
+                return chat["id"]
+        time.sleep(2)
+
+
+def analyze(symbol, candles):
+    """candles: закриті свічки Binance, остання — найновіша."""
+    last, previous = candles[-1], candles[:-1]
+    open_price, close_price = float(last[1]), float(last[4])
+    volume, taker_buy = float(last[5]), float(last[9])
+    if volume == 0 or not previous:
+        return None
+    average = sum(float(c[5]) for c in previous) / len(previous)
+    share = taker_buy / volume
+    change = (close_price / open_price - 1) * 100
+    spike = volume / average if average else 0
+
+    signals = []
+    if share >= BUY_HIGH:
+        signals.append("🟢 Попит на покупку зріс")
+    elif share <= BUY_LOW:
+        signals.append("🔴 Попит на покупку знизився")
+    if change >= PRICE_MOVE:
+        signals.append("📈 Ціна різко росте")
+    elif change <= -PRICE_MOVE:
+        signals.append("📉 Ціна різко падає")
+    if spike >= VOLUME_SPIKE:
+        signals.append("⚡ Незвично великий обсяг")
+    if not signals:
+        return None
+    return (f"{symbol} ({INTERVAL})\n" + "\n".join(signals) +
+            f"\nЦіна: {close_price:g} ({change:+.2f}%)"
+            f"\nЧастка покупок: {share:.0%}, обсяг: x{spike:.1f}"
+            "\nЦе не прогноз і не порада.")
+
+
+def main():
+    if not TOKEN:
+        raise SystemExit("Задайте змінну TELEGRAM_TOKEN")
+    chat_id = CHAT_ID or find_chat_id()
+    once = os.environ.get("RUN_ONCE") == "1"  # режим для GitHub Actions
+    if once and not CHAT_ID:
+        raise SystemExit("Задайте CHAT_ID")
+    if not once or os.environ.get("TEST") == "workflow_dispatch":
+        telegram("sendMessage", chat_id=chat_id, text="Бот запущений: " + ", ".join(SYMBOLS))
+    seen, failed = {}, False
+    while True:
+        for symbol in SYMBOLS:
+            try:
+                data = get_json("https://data-api.binance.vision/api/v3/klines",
+                                {"symbol": symbol, "interval": INTERVAL, "limit": 22})
+                closed = data[:-1]  # остання свічка ще формується
+                if seen.get(symbol) == closed[-1][6]:
+                    continue
+                message = analyze(symbol, closed)
+                if message:
+                    telegram("sendMessage", chat_id=chat_id, text=message)
+                seen[symbol] = closed[-1][6]
+            except Exception as error:
+                failed = True
+                # не друкуємо URL, щоб токен не потрапив у журнал
+                print(symbol, "помилка:", type(error).__name__, getattr(error, "code", ""))
+        if once:
+            if failed:
+                raise SystemExit(1)
+            return
+        time.sleep(CHECK_EVERY)
+
+
+if __name__ == "__main__":
+    main()
